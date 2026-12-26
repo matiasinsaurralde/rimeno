@@ -75,6 +75,9 @@ type stream struct {
 // terminal chunk carries Final (the assembled rimeno.Response). io.EOF signals the
 // end of the stream.
 func (s *stream) Recv() (rimeno.StreamChunk, error) {
+	if s.done {
+		return rimeno.StreamChunk{}, io.EOF
+	}
 	for s.sc.Scan() {
 		line := strings.TrimSpace(s.sc.Text())
 		if line == "" || !strings.HasPrefix(line, "data:") {
@@ -87,6 +90,16 @@ func (s *stream) Recv() (rimeno.StreamChunk, error) {
 		var sr streamResponse
 		if err := json.Unmarshal([]byte(data), &sr); err != nil {
 			continue // ignore keep-alives / unparseable frames
+		}
+		if sr.Error != nil {
+			s.done = true
+			var problem struct {
+				Message string `json:"message"`
+			}
+			if err := json.Unmarshal(*sr.Error, &problem); err != nil || problem.Message == "" {
+				return rimeno.StreamChunk{}, fmt.Errorf("openai: chat stream failed")
+			}
+			return rimeno.StreamChunk{}, fmt.Errorf("openai: chat stream error: %s", problem.Message)
 		}
 		var chunk rimeno.StreamChunk
 		emit := false
@@ -143,9 +156,6 @@ func (s *stream) Recv() (rimeno.StreamChunk, error) {
 }
 
 func (s *stream) finalChunk() (rimeno.StreamChunk, error) {
-	if s.done {
-		return rimeno.StreamChunk{}, io.EOF
-	}
 	s.done = true
 	// Fall back to the reasoning channel when no content streamed and there are no
 	// tool calls — mirrors the non-streaming assistantText behavior for reasoning
