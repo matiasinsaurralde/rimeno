@@ -116,6 +116,7 @@ type completionTokensDetails struct {
 }
 
 type streamResponse struct {
+	Error   *json.RawMessage `json:"error"`
 	Choices []struct {
 		Index        int         `json:"index"`
 		Delta        wireMessage `json:"delta"`

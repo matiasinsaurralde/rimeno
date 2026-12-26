@@ -191,6 +191,71 @@ func TestStream(t *testing.T) {
 	}
 }
 
+func TestStream_ProviderErrorIsTerminal(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = fmt.Fprint(w, `data: {"choices":[{"delta":{"content":"Partial"}}],"error":null}
+
+data: {"error":{"message":"generation failed","type":"server_error","metadata":{"raw":"internal detail"}}}
+
+data: [DONE]
+
+`)
+	}))
+	defer srv.Close()
+
+	c := openai.New(openai.WithBaseURL(srv.URL), openai.WithModel("m"))
+	st, err := c.Stream(context.Background(), &rimeno.Request{Messages: []rimeno.Message{rimeno.UserMessage("hi")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	if chunk, err := st.Recv(); err != nil || chunk.TextDelta != "Partial" {
+		t.Fatalf("first chunk = %+v, err = %v", chunk, err)
+	}
+	if chunk, err := st.Recv(); err == nil || !strings.Contains(err.Error(), "generation failed") || chunk.Final != nil {
+		t.Fatalf("want provider error without a final answer, got %+v, err = %v", chunk, err)
+	} else if strings.Contains(err.Error(), "internal detail") {
+		t.Fatalf("error exposed provider metadata: %v", err)
+	}
+	if chunk, err := st.Recv(); err != io.EOF || chunk.Final != nil {
+		t.Fatalf("want EOF after provider error, got %+v, err = %v", chunk, err)
+	}
+}
+
+func TestStream_FailedTurnDoesNotRunTools(t *testing.T) {
+	var requests, calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		if requests.Add(1) == 1 {
+			_, _ = fmt.Fprint(w, `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"count","arguments":"{}"}}]}}]}
+
+data: {"error":{"message":"provider interrupted"},"choices":[{"finish_reason":"error","delta":{}}]}
+
+`)
+		}
+		_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+
+	count := rimeno.NewTool("count", "count calls", func(_ context.Context, _ struct{}) (int32, error) {
+		return calls.Add(1), nil
+	})
+	c := openai.New(openai.WithBaseURL(srv.URL), openai.WithModel("m"))
+	agent, err := rimeno.New(rimeno.Config{Model: c, Stream: true, Tools: []rimeno.Tool{count}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := agent.Run(context.Background(), "count")
+	if err == nil || !strings.Contains(err.Error(), "provider interrupted") || res.StopReason != rimeno.StopReasonError {
+		t.Errorf("want provider error, got stop reason %q, err = %v", res.StopReason, err)
+	}
+	if calls.Load() != 0 || requests.Load() != 1 {
+		t.Errorf("tool calls = %d, model requests = %d, want 0 and 1", calls.Load(), requests.Load())
+	}
+}
+
 // TestEndToEnd drives the whole rimeno loop through the real client against a fake
 // server that first requests a tool then answers.
 func TestEndToEnd_LoopThroughClient(t *testing.T) {
